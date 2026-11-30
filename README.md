@@ -32,6 +32,42 @@ with ManagedListener(connection_limit=2) as listener:
 
 `demo_managed.py` walks through a failing candidate, a killed active generation and a successor takeover, printing real pids, responses, slot usage and the kernel listen-queue depth.
 
+## Multiplexing worker
+
+`mux_worker.py` is an optional managed worker that funnels every accepted client connection through a single uplink TCP connection to an aggregator. Local clients still speak plain TCP; the aggregator sees one framed stream per client on the shared uplink.
+
+```python
+from activation import ManagedListener
+
+with ManagedListener(connection_limit=8) as listener:
+    worker = listener.replace('mux_worker.py', 'mux', '9000')
+    # clients connect to listener.address as usual; the aggregator accepts
+    # one TCP connection on 127.0.0.1:9000 and speaks the frame protocol
+```
+
+The last argument is the aggregator's `127.0.0.1` port (decimal, 1–65535). The worker keeps at most one uplink connection at a time and reuses it while idle; up to `connection_limit` clients (at most eight) are multiplexed onto it.
+
+### Frames on the uplink
+
+Every frame is a 7-byte header — 1-byte type, 4-byte unsigned stream id, 2-byte unsigned payload length, all network byte order — followed by the payload. TCP may split or merge frames at any byte boundary. Stream ids start at 1 and increase per uplink connection; each local connection gets one `OPEN`, and ids are never reused on the same uplink.
+
+| type | direction | payload |
+| --- | --- | --- |
+| `1 OPEN` | worker → aggregator | empty: allocate a stream |
+| `2 OPEN_OK` | aggregator → worker | uint32 initial send credit, 0–4096 |
+| `3 DATA` | both | 1–1024 bytes of stream data |
+| `4 WINDOW` | both | uint32 added credit for the sender, 1–4096 |
+| `5 FIN` | both | empty: this direction is finished |
+| `6 RESET` | both | empty: abort the stream |
+
+Rules the aggregator must follow:
+
+- **Credit.** Send `OPEN_OK` before anything else for a stream (or `RESET` to refuse it). Each direction is limited to at most 4096 outstanding data bytes of credit. Right after `OPEN_OK` the worker grants its first 4096 reverse bytes with a `WINDOW`; afterwards it returns credit only for bytes actually written to the local socket (possibly batched, including the final bytes after a reverse `FIN`). Never send `DATA` beyond the credit you hold, and never let either direction's available credit exceed 4096: the worker resets only the offending stream (`RESET`) and keeps the others. The same applies to a duplicate `OPEN_OK` or to `DATA`/`WINDOW`/`FIN` before `OPEN_OK`.
+- **Half-close.** `FIN` ends one direction; the other keeps flowing. The worker delivers all prior reverse data to the local client before closing that half, and sends its own `FIN` only after the last local bytes — even when the final `DATA` exactly spent the credit.
+- **Failure scope.** `RESET` aborts one stream; late well-formed frames for a closed stream are discarded. An unassigned stream id, an `OPEN` from the aggregator, an unknown type, a length that does not match the type, or an uplink that ends mid-frame tears down the whole link instead: every local stream of the link is closed and nothing is replayed. The next client dials a fresh uplink with its own stream-id space; if that dial fails, only the clients waiting for it are closed and later clients may retry.
+
+`demo_mux.py` shows two clients sharing one uplink, printing the real frames, echoed data and EOFs.
+
 Python 3.9+ with the standard library.
 
 ```sh
@@ -40,6 +76,7 @@ python3 -m venv .venv
 .venv/bin/python -m unittest -v
 .venv/bin/python demo.py
 .venv/bin/python demo_managed.py
+.venv/bin/python demo_mux.py
 ```
 
 ```text
