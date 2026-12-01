@@ -68,6 +68,39 @@ Rules the aggregator must follow:
 
 `demo_mux.py` shows two clients sharing one uplink, printing the real frames, echoed data and EOFs.
 
+## Routed shared entry
+
+`RoutedListener(routes, route_limit, backlog=8, connection_limit=5)` keeps one managed entry whose clients are routed to different loopback downstreams by the first bytes they write. It keeps `address`, `snapshot()`, `close()` and the context-manager use of `ManagedListener`; `replace_router(label, timeout=3)` starts or replaces the actual routing worker and returns its `subprocess.Popen`, following the same takeover, failure, draining and global `connection_limit` rules.
+
+```python
+from activation import RoutedListener
+
+routes = {
+    'build': {'prefix': b'GET /build', 'primary': 7001, 'reserved': 1},
+    'bulk':  {'prefix': b'GET /b', 'primary': 7002,
+              'fallback': 7003, 'reserved': 0},
+}
+with RoutedListener(routes, route_limit=2) as listener:
+    worker = listener.replace_router('v1')
+    # clients connect to listener.address and send their first bytes
+```
+
+A route maps a name (1–32 ASCII bytes of letters, digits, `_` or `-`) to a `prefix` (1–32 distinct bytes), a `primary` port and an optional `fallback` port (both 127.0.0.1, 1–65535, and different), plus an integer `reserved` seat count. `route_limit` (1–8) is the total number of downstream seats shared by both generations; the reservations may not exceed it. Invalid configurations raise `TypeError`/`ValueError` in the constructor, before any listener is opened; the same table is used for the whole lifetime of the instance. Integers reject booleans.
+
+The longest matching prefix wins. TCP may split the first bytes anywhere, so while a longer candidate could still match a complete shorter one the worker waits for the next bytes (or the client's write-side EOF). At EOF the longest complete prefix is chosen. With no match the client receives `ERR route\n` and is closed without any downstream dial.
+
+**How a client ends sending.** A client finishes its request with `client.shutdown(socket.SHUT_WR)` (a half-close), not by closing the socket: the forward EOF is forwarded after every queued byte, while the reverse direction stays open for the response. A normal EOF on either side shuts down only that direction. A full close ends the seat when both directions have finished.
+
+**Seats.** A seat is counted from the first dial until the downstream socket closes in both directions, and stays with the connection through a successful handover. Occupied seats on a route count against its own reservation first, the excess against the shared pool; the shared pool is `route_limit` minus the sum of reservations. Waiting connections are granted in the order their route decision was recorded, skipping any that cannot be seated yet (their position is kept), so a `build` client can use its reserved seat past a `bulk` client that is waiting for an exhausted shared pool while `bulk` clients that are ready keep their relative order. `snapshot()` and `route_snapshot()` (both callable from another thread) report live pids, `classifying` as `(worker_pid, inspected_bytes)` pairs, `waiting` as `(worker_pid, route_name)` in queue order, and `in_use` per route; they never include client payload.
+
+**Dials and failures.** The primary is tried first; if it fails explicitly or does not connect within a three-second dial limit and a `fallback` is configured, one retry uses the same connection and seat. Once the TCP connect completes only that one downstream is used. If every attempt fails the client receives `ERR upstream\n` and its waiting entry, connections and seat are cleared. If the routing worker exits unexpectedly, its seats and waiting entries are reclaimed, its already received clients drop with it, and waiters of the other generation carry on.
+
+`demo_routed.py` prints the real bytes, waiting order, per-route seat counts and the handover sequence described above.
+
+### Worker event channel
+
+`routed_worker.py` is the managed worker started by `replace_router`. It reads the first bytes, reports `CLASSIFY`/`WAIT`/`CLASSIFIED` to the listener, then dials only after a `GRANT` (no seat yet) and `GO` (seat recorded). It reports `START`/`RETRY` for the dial attempts, `REFUSE` for no match, `ERR` when both attempts fail, and `END` when a connected stream is over in both directions (which frees the seat and the connection slot). Forwarding supports backpressure and half-closes in both directions, buffering at most 4096 user-space bytes per connection and direction including bytes of a consumed but not yet forwarded prefix. `Listener`, `ManagedListener.replace`, `worker.py` and `mux_worker.py` keep working unchanged.
+
 Python 3.9+ with the standard library.
 
 ```sh
@@ -77,6 +110,7 @@ python3 -m venv .venv
 .venv/bin/python demo.py
 .venv/bin/python demo_managed.py
 .venv/bin/python demo_mux.py
+.venv/bin/python demo_routed.py
 ```
 
 ```text
