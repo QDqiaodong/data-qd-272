@@ -140,12 +140,105 @@ printf 'READ ONLINE index 0:4096,16384:16\n' | nc 127.0.0.1 7000
 
 Ranges must be in bounds with `length > 0`, cover at most 16 distinct blocks and total at most 65536 bytes; overlapping or repeated ranges are delivered in request order. Syntax errors, unknown artifact names and out-of-range requests answer `ERR syntax`, `ERR artifact` and `ERR range`. Mirrors are asked with one `BLOCKS artifact index[,index...]` request per connection, answered by `DATA <index> <length>` frames followed by the block bytes and EOF, or a bare `MISS`; a block is only accepted when its length and SHA-256 match the manifest.
 
+## Event subscription worker
+
+`event_worker.py` is a managed worker for publishing build/deployment events on a loopback TCP entry and letting subscribers catch up across public-history rotation. A publisher commits whole batches without waiting for any subscriber; an already admitted subscription keeps delivering its matching events in order even after those records have left the public history, until they are acknowledged or its backlog overflows.
+
+```python
+from activation import ManagedListener
+
+with ManagedListener(connection_limit=8) as listener:
+    listener.replace('event_worker.py', 'events',
+                     'build,deploy,noise', '4', '4')
+    # args: TOPICS (comma list, 1..8 distinct names of 1..24
+    #       ASCII letters/digits/_/-), RETAIN 1..256 (public events
+    #       kept across all topics), PENDING 1..64 (owed matching
+    #       events per subscription)
+```
+
+Invalid topic tables or out-of-range/non-decimal `retain`/`pending` make `replace()` raise `TransitionError('startup-failed')` through the same startup failure path as the other workers. Publishers and subscribers share the listener's `connection_limit` seats (at most eight total here). Sequence numbers, history and subscriptions live only in the worker process and disappear when it exits; an old position can renew a subscription only inside that same generation.
+
+### Wire protocol
+
+Every header is an LF-terminated ASCII line of at most 128 bytes including the LF; integers are unsigned decimal. A body is the fixed number of raw bytes named by its header, with no separator before the next line, and TCP may split anywhere. The first successful `PUB` or `SUB` fixes the connection role: publishers then send only `PUB`; subscribers only `NEXT` and `ACK`.
+
+- `PUB <count>\n` followed by `count` × (`ITEM <topic> <length>\n` + body), `count` 1–8 and each body 1–16384 bytes. A complete valid batch commits atomically with contiguous sequences starting at 1 and answers `OK <first> <last>\n`; batches from different publishers commit in one common order. An unknown topic answers `ERR topic\n`; a malformed request, wrong role, overlong header or EOF mid-batch answers `ERR syntax\n`; both close the connection. A commit past `2^63-1` rejects the whole batch with `ERR sequence\n`.
+- `SUB <after> <topic>[,<topic>...]\n` (1–8 distinct topics) answers `CURSOR <after> <fence>\n`, where `fence` is the last committed sequence at the admission boundary and the initial backlog is the matching public-history events with `after < seq <= fence`. Admission errors close the connection: `ERR future <fence>` when `after > fence`; `ERR gap <floor> <fence>` when `after` is below the highest sequence already evicted for the selected topics (`floor`, 0 if nothing was evicted); `ERR backlog <count> <fence>` when the initial matching count exceeds `pending`.
+- `NEXT <limit>\n` (1–8) returns `EVENTS <count>\n` followed by `EVENT <seq> <topic> <length>\n` and that record's raw bytes (each header immediately followed by its body), or `EMPTY <tail>\n` with the global commit boundary used for the decision. Every non-empty reply must be closed by `ACK <last_seq>\n`; the reply is `ACKED <seq>\n` and the group is released. Re-ACKing a position at or below the current ack position returns the current `ACKED` position; ACKing a non-last record of the open group or issuing `NEXT` while a group is unacked answers `ERR ack\n` and leaves state unchanged. Unacked records still count against `pending`.
+- If a commit pushes a live subscription's total owed matching events over `pending`, that subscription is permanently killed and its backlog released; its next `NEXT`/`ACK` gets `ERR lag <last_ack>\n` and the connection closes (`last_ack` is its last confirmed position, initially `after`). A response already being written is finished; an ACK arriving after the kill cannot revive it.
+
+### Minimal publish, subscribe and acknowledge example
+
+```python
+import socket
+
+from activation import ManagedListener
+
+
+def reader_for(sock):
+    return sock.makefile('rb')
+
+
+with ManagedListener(connection_limit=8) as listener:
+    listener.replace('/path/to/event_worker.py', 'events',
+                     'build,deploy,noise', '4', '4')
+    address = listener.address
+
+    # --- Publisher: one batch; each ITEM line is immediately followed by
+    #     exactly its declared body bytes.
+    pub = socket.create_connection(address, timeout=5)
+    pub_r = reader_for(pub)
+    pub.sendall(b'PUB 2\n'
+                b'ITEM build 5\nhello'
+                b'ITEM deploy 2\nv1')
+    print(pub_r.readline())          # b'OK 1 2\n'
+    pub.close()
+
+    # --- Subscriber: resume from processed position 0, topic build only.
+    sub = socket.create_connection(address, timeout=5)
+    sub_r = reader_for(sub)
+    sub.sendall(b'SUB 0 build\n')
+    print(sub_r.readline())          # b'CURSOR 0 2\n'
+
+    sub.sendall(b'NEXT 8\n')
+    print(sub_r.readline())          # b'EVENTS 1\n'
+    event_header = sub_r.readline().split()
+    seq, topic, length = int(event_header[1]), event_header[2], int(event_header[3])
+    body = sub_r.read(length)        # exactly the raw event bytes
+    print(seq, topic, body)          # 1 b'build' b'hello'
+
+    # The group is processed only once its last record is acknowledged.
+    sub.sendall(b'ACK %d\n' % seq)
+    print(sub_r.readline())          # b'ACKED 1\n'
+
+    sub.sendall(b'NEXT 8\n')
+    print(sub_r.readline())          # b'EMPTY 2\n'  (tail = last commit)
+    sub.close()
+```
+
+Run the automated acceptance and regression cases with:
+
+```sh
+python3 -m unittest -v test_event.py
+```
+
+The suite drives real worker processes and sockets, including the three scripted rotation scenarios (stalled half-batch concurrent with successful publishes, `ERR gap 3 8`/`ERR gap 13 17`, `ERR lag 0`, delivery of the rotated-out seq 13, and the maximum-config 48 MiB noise flood with a Linux `VmHWM` growth check below 28 MiB).
+
+### Recovering after `ERR gap` and `ERR lag`
+
+Keep the last sequence you have fully processed and acknowledged (`last_ack`; a fresh subscription starts at its `SUB <after>` value). On a reconnect:
+
+1. **`ERR gap <floor> <fence>`** — the public history no longer contains the matching events up to `floor` for your topics, so no new subscription can replay that prefix. Reconnect and send `SUB <floor> <topics>` (or `SUB <your_last_ack> <topics>` when that position is already at or above `floor`). The reported `floor` is the safe resume point; events below it are gone for this worker generation.
+2. **`ERR lag <last_ack>`** — the old subscription exceeded its owed-backlog cap and was destroyed; the payload is its final confirmation position. Open a new connection and send `SUB <last_ack> <topics>`. If that answers `ERR gap <floor> <fence>`, rotation has passed the confirmation position while the subscription was dead, so apply step 1 with the new `floor` and continue from there.
+3. Within the same worker generation a reconnect at a valid position re-selects whatever matching events remain in public history; a subscription that was never killed can instead keep its connection and simply complete the pending `ACK`/`NEXT` cycle. After a worker exit or managed handover to a new generation the sequence restarts at 1, so an old position is rejected with `ERR future <fence>`; start the new generation from `0` (or the new fence) and treat the old sequence space as closed.
+
 Python 3.9+ with the standard library.
 
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip check
 .venv/bin/python -m unittest -v
+.venv/bin/python -m unittest -v test_event.py
 .venv/bin/python demo.py
 .venv/bin/python demo_managed.py
 .venv/bin/python demo_mux.py
