@@ -101,6 +101,45 @@ The longest matching prefix wins. TCP may split the first bytes anywhere, so whi
 
 `routed_worker.py` is the managed worker started by `replace_router`. It reads the first bytes, reports `CLASSIFY`/`WAIT`/`CLASSIFIED` to the listener, then dials only after a `GRANT` (no seat yet) and `GO` (seat recorded). It reports `START`/`RETRY` for the dial attempts, `REFUSE` for no match, `ERR` when both attempts fail, and `END` when a connected stream is over in both directions (which frees the seat and the connection slot). Forwarding supports backpressure and half-closes in both directions, buffering at most 4096 user-space bytes per connection and direction including bytes of a consumed but not yet forwarded prefix. `Listener`, `ManagedListener.replace`, `worker.py` and `mux_worker.py` keep working unchanged.
 
+## Offline artifact reader
+
+`artifact_worker.py` is an optional managed worker for deployments that mostly read an index, metadata and a few data segments of a build artifact. The deployer verifies and publishes a set of blocks ahead of time; those blocks stay readable after one of the artifact's two mirrors stops serving correct bytes. A client can also fill a block on demand, and every byte answered was checked against the trusted local manifest by this worker.
+
+```python
+from activation import ManagedListener
+
+with ManagedListener(connection_limit=4) as listener:
+    worker = listener.replace('artifact_worker.py', 'artifact',
+                              'manifest.json', '7001', '7002', '8')
+    # clients connect to listener.address and send one request line
+```
+
+Startup arguments are the manifest path, the primary and backup mirror ports (different, 127.0.0.1, 1–65535) and `cache_blocks`, the number of blocks this worker may publish (1–128; a short final block uses one slot). The cache lives only as long as this managed generation. The manifest is a trusted local UTF-8 JSON file of at most 1 MiB with one to 32 artifacts keyed by a name of 1–32 letters, digits, `_` or `-`:
+
+```json
+{
+  "index": {"length": 20500,
+            "sha256": "…64 lowercase hex chars of the whole artifact…",
+            "blocks": ["…sha256 of block 0…", "…block 1…", "…"]}
+}
+```
+
+The first blocks are 4096 bytes and the last one is the actual remainder, so the block list has `ceil(length / 4096)` entries and indexes start at 0. An invalid manifest or configuration makes `replace()` raise `TransitionError('startup-failed')`, like any other worker that fails `initialize()`.
+
+Clients send one LF-terminated ASCII request of at most 512 bytes per connection, then may half-close and read until EOF:
+
+```sh
+printf 'WARM index 0,4\n' | nc 127.0.0.1 7000
+printf 'READ OFFLINE index 0:4096,16384:16\n' | nc 127.0.0.1 7000
+printf 'READ ONLINE index 0:4096,16384:16\n' | nc 127.0.0.1 7000
+```
+
+- `WARM artifact index[,index...]` publishes 1–16 distinct blocks as one group and answers `OK`. Blocks already published need neither a mirror nor a new slot. If a mirror cannot supply every missing block the answer is `ERR unavailable`; if the group verifies but the cache would exceed `cache_blocks` at publish time the answer is `ERR capacity`. Neither failure changes what is published.
+- `READ OFFLINE artifact start:length[,start:length...]` serves 1–16 ranges using only published blocks, without contacting any mirror. If any covered block is not published it answers `ERR offline` and touches nothing.
+- `READ ONLINE artifact start:length[,start:length...]` serves the same ranges, reusing published blocks and temporarily fetching and verifying the rest from the primary, then the backup (at most one request per mirror). If the missing blocks cannot all be verified it answers `ERR unavailable`. The temporary fill is not published, so it does not change offline availability; the whole reply is verified before the first byte is sent.
+
+Ranges must be in bounds with `length > 0`, cover at most 16 distinct blocks and total at most 65536 bytes; overlapping or repeated ranges are delivered in request order. Syntax errors, unknown artifact names and out-of-range requests answer `ERR syntax`, `ERR artifact` and `ERR range`. Mirrors are asked with one `BLOCKS artifact index[,index...]` request per connection, answered by `DATA <index> <length>` frames followed by the block bytes and EOF, or a bare `MISS`; a block is only accepted when its length and SHA-256 match the manifest.
+
 Python 3.9+ with the standard library.
 
 ```sh
