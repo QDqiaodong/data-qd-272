@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -853,3 +854,778 @@ def _close_silently(conn):
         conn.close()
     except OSError:
         pass
+
+
+# ---------------------------------------------------------------- session mode
+
+SESSION_MAX_REQUEST = 256          # one request including its trailing LF
+SESSION_MAX_RESPONSE = 131072
+SESSION_STAGE_LIMIT = 256          # later input staged per busy session
+SESSION_SNDBUF_MIN = 1024
+SESSION_SNDBUF_MAX = 65536
+
+
+def _check_session_send_buffer(value):
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError('send_buffer must be an int or None, got %s'
+                        % type(value).__name__)
+    if not SESSION_SNDBUF_MIN <= value <= SESSION_SNDBUF_MAX:
+        raise ValueError('send_buffer must be between %d and %d, got %r'
+                         % (SESSION_SNDBUF_MIN, SESSION_SNDBUF_MAX, value))
+    return value
+
+
+class _SessionRequest:
+    """One request currently being processed by a worker generation."""
+
+    __slots__ = ('cid', 'gen', 'frame')
+
+    def __init__(self, cid, gen, frame):
+        self.cid = cid
+        self.gen = gen
+        self.frame = frame
+
+
+class _Session:
+    """One client TCP connection owned by the listener process."""
+
+    def __init__(self, cid, conn):
+        self.cid = cid
+        self.conn = conn
+        self.thread = None
+        self.wake_r, self.wake_w = socket.socketpair()
+        self.wake_r.setblocking(False)
+        self.wake_w.setblocking(False)
+        # Input side: ``line`` is the LF-less partial request, ``queue``
+        # holds complete frames not yet dispatched.  Only the pump thread
+        # mutates these two.
+        self.line = bytearray()
+        self.queue = collections.deque()
+        self.inflight = None          # _SessionRequest, shared under cond
+        # Output side: ordered response/error bytes still in user space,
+        # i.e. not yet handed to the kernel TCP send queue.
+        self.out_lock = threading.Lock()
+        self.outbuf = bytearray()
+        self.client_eof = False       # client shut its write direction
+        self.fatal = None             # None or 'framing'
+        self.dying = False            # terminal frame queued; flush then close
+        self.closed = False
+        self.abort = False            # listener/gen death asks for teardown
+
+    def wake(self):
+        try:
+            self.wake_w.send(b'\0')
+        except (BlockingIOError, OSError):
+            pass
+
+    def drain_wake(self):
+        try:
+            while self.wake_r.recv(64):
+                pass
+        except (BlockingIOError, OSError):
+            pass
+
+    def pending_bytes(self):
+        with self.out_lock:
+            return len(self.outbuf)
+
+    def append_output(self, data):
+        with self.out_lock:
+            self.outbuf.extend(data)
+        self.wake()
+
+    def staged_bytes(self):
+        return len(self.line) + sum(len(frame) for frame in self.queue)
+
+
+class _SessionGen:
+    """Bookkeeping for one session-worker subprocess generation."""
+
+    def __init__(self, popen, control, label):
+        self.popen = popen
+        self.control = control
+        self.label = label
+        # starting (candidate, READY not yet effective) -> active -> draining;
+        # 'rejected' after a failed transition, 'gone' once the monitor reaps.
+        self.state = 'starting'
+        self.ready = False
+        self.failed = False
+        self.init_error = None
+        self.outstanding = 0          # REQ sent without a collected outcome
+        self.send_lock = threading.Lock()
+        self.reaped = threading.Event()
+        self.monitor = None
+
+
+class SessionListener:
+    """Long-lived TCP sessions carried across replacing worker generations.
+
+    Unlike :class:`ManagedListener`, the listener itself keeps every accepted
+    client socket for the whole life of the session: a per-session pump reads
+    LF-framed requests (at most 256 bytes including LF), keeps at most one
+    request in flight to a worker generation and stages at most 256 bytes of
+    further input, so a stalled or pipelining client applies TCP backpressure
+    only to its own session.  Worker processes are request/response engines
+    started through :func:`worker.run_session_worker`; the listener relays raw
+    request bytes and writes the returned response bytes verbatim in order.
+
+    A replacement starts the candidate, waits for its ``READY`` and then
+    enters ``quiescing``: the old generation may finish requests it already
+    started but starts no new ones and the candidate processes no business.
+    Only after every old in-flight request has produced a complete response
+    or a definitive error does the cutover commit; responses already produced
+    keep draining to the original client connection ahead of new-generation
+    responses.  A failed/timed-out candidate is reclaimed and the old
+    generation regains eligibility with all sessions and their queued data
+    intact.
+    """
+
+    def __init__(self, backlog=8, connection_limit=2, send_buffer=None):
+        _bounded_int('backlog', backlog, 1, 32)
+        _bounded_int('connection_limit', connection_limit, 1, 8)
+        send_buffer = _check_session_send_buffer(send_buffer)
+        self._limit = connection_limit
+        self._send_buffer = send_buffer
+        self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        with ExitStack() as cleanup:
+            cleanup.callback(self._socket.close)
+            self._socket.bind(('127.0.0.1', 0))
+            self._socket.listen(backlog)
+            self.address = self._socket.getsockname()
+            cleanup.pop_all()
+        self._socket.setblocking(False)
+        self._cond = threading.Condition()
+        self._closed = False
+        self._gens = []                       # at most two, removed after reap
+        self._sessions = {}                   # cid -> _Session
+        self._in_use = 0
+        self._phase = 'idle'                  # idle | starting | quiescing
+        self._transition = None               # candidate _SessionGen
+        self._cid_seq = itertools.count(1)
+        self._wake_r, self._wake_w = socket.socketpair()
+        self._wake_r.setblocking(False)
+        self._wake_w.setblocking(False)
+        self._acceptor = threading.Thread(
+            target=self._accept_loop, name='session-listener-accept',
+            daemon=True)
+        self._acceptor.start()
+
+    # ------------------------------------------------------------------ API
+
+    def replace(self, worker_path, label, *args, timeout=3):
+        """Start the next session generation and return its ``Popen``.
+
+        Returns after the candidate initialized and the cutover committed.
+        Raises :class:`TransitionError` with ``reason`` ``busy``,
+        ``startup-failed`` or ``startup-timeout``.
+        """
+        with self._cond:
+            if self._closed:
+                raise RuntimeError('listener is closed')
+        ManagedListener._check_replace_args(label, args, timeout)
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            if self._closed:
+                raise RuntimeError('listener is closed')
+            if self._phase != 'idle':
+                raise TransitionError('busy',
+                                      'a session replacement is in progress')
+            if len(self._gens) >= 2:
+                raise TransitionError('busy',
+                                      'no free generation slot '
+                                      '(two generations not reaped yet)')
+            parent_end, child_end = socket.socketpair()
+            try:
+                popen = subprocess.Popen(
+                    [sys.executable, str(Path(worker_path)), '--session',
+                     str(child_end.fileno()), label, *args],
+                    pass_fds=(child_end.fileno(),))
+            except Exception:
+                parent_end.close()
+                child_end.close()
+                raise
+            child_end.close()
+            gen = _SessionGen(popen, parent_end, label)
+            self._gens.append(gen)
+            self._transition = gen
+            self._phase = 'starting'
+            gen.monitor = threading.Thread(
+                target=self._monitor_gen, args=(gen,),
+                name='session-gen-monitor', daemon=True)
+            gen.monitor.start()
+        self._run_transition(gen, deadline)
+        return gen.popen
+
+    def snapshot(self):
+        """Generation pids, slot/phase/pending-output state (any thread)."""
+        with self._cond:
+            result = {'active': None, 'starting': None, 'draining': None,
+                      'in_use': self._in_use, 'phase': self._phase,
+                      'pending_output': 0}
+            for gen in self._gens:
+                if gen.state == 'active':
+                    result['active'] = gen.popen.pid
+                elif gen.state == 'starting':
+                    result['starting'] = gen.popen.pid
+                elif gen.state == 'draining':
+                    result['draining'] = gen.popen.pid
+            result['pending_output'] = sum(
+                session.pending_bytes()
+                for session in self._sessions.values())
+            return result
+
+    def close(self):
+        """Stop accepting and reclaim sessions, worker processes and fds."""
+        with self._cond:
+            if self._closed:
+                return
+            self._closed = True
+            gens = list(self._gens)
+            sessions = list(self._sessions.values())
+        self._wake_acceptor()
+        self._acceptor.join(timeout=5)
+        try:
+            self._socket.close()
+        except OSError:
+            pass
+        for session in sessions:
+            session.abort = True
+            session.wake()
+        for session in sessions:
+            if session.thread is not None:
+                session.thread.join(timeout=5)
+        for gen in gens:
+            if gen.popen.poll() is None:
+                try:
+                    gen.popen.terminate()
+                except OSError:
+                    pass
+        for gen in gens:
+            try:
+                gen.popen.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    gen.popen.kill()
+                except OSError:
+                    pass
+                gen.popen.wait()
+        for gen in gens:
+            if gen.monitor is not None:
+                gen.monitor.join(timeout=3)
+        for gen in gens:
+            try:
+                gen.control.close()
+            except OSError:
+                pass
+        try:
+            self._wake_r.close()
+            self._wake_w.close()
+        except OSError:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    # ------------------------------------------------------------- transition
+
+    def _run_transition(self, gen, deadline):
+        failure = None
+        old = None
+        committed = False
+        with self._cond:
+            # Phase 1: candidate initialization.
+            while not gen.ready and not gen.failed and not self._closed:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._cond.wait(remaining)
+            if self._closed:
+                raise RuntimeError('listener is closed')
+            if gen.failed or gen.state != 'starting':
+                failure = TransitionError(
+                    'startup-failed', self._failure_detail(gen))
+            elif not gen.ready:
+                failure = TransitionError(
+                    'startup-timeout',
+                    'session worker %r did not initialize within the '
+                    'replacement timeout' % gen.label)
+            else:
+                # Candidate initialized: the old generation yields new work.
+                old = self._active_gen_locked()
+                if old is not None:
+                    old.state = 'draining'
+                self._phase = 'quiescing'
+                self._cond.notify_all()
+                # Phase 2: wait for every request the old gen started to
+                # reach a complete response or a definitive error.
+                while old is not None and old.outstanding > 0:
+                    if gen.failed or gen.state != 'starting' or self._closed:
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._cond.wait(remaining)
+                if self._closed:
+                    raise RuntimeError('listener is closed')
+                if gen.failed or gen.state != 'starting':
+                    failure = TransitionError(
+                        'startup-failed', self._failure_detail(gen))
+                elif old is not None and old.outstanding > 0:
+                    failure = TransitionError(
+                        'startup-timeout',
+                        'old generation %r still has %d started request(s) '
+                        'unfinished when the replacement timeout elapsed'
+                        % (old.label, old.outstanding))
+                else:
+                    gen.state = 'active'
+                    self._phase = 'idle'
+                    self._transition = None
+                    committed = True
+                    self._cond.notify_all()
+        if failure is not None:
+            self._rollback_failure(gen, old)
+            raise failure
+        if committed:
+            if old is not None:
+                self._send_drain(old)
+            self._wake_all_sessions()
+
+    def _rollback_failure(self, gen, old):
+        """Reclaim the candidate and restore the old gen's eligibility."""
+        with self._cond:
+            gen.state = 'rejected'
+            if self._transition is gen:
+                self._transition = None
+            self._phase = 'idle'
+            if old is not None and old.state == 'draining':
+                old.state = 'active'
+            self._cond.notify_all()
+        self._retire_gen(gen)
+        self._wake_all_sessions()
+
+    def _retire_gen(self, gen):
+        """Terminate a rejected candidate and wait until its monitor reaps."""
+        popen = gen.popen
+        if popen.poll() is None:
+            try:
+                popen.terminate()
+            except OSError:
+                pass
+        if not gen.reaped.wait(2.0):
+            try:
+                popen.kill()
+            except OSError:
+                pass
+            gen.reaped.wait(5.0)
+
+    def _send_drain(self, gen):
+        try:
+            with gen.send_lock:
+                gen.control.sendall(b'DRAIN\n')
+        except OSError:
+            pass
+
+    def _failure_detail(self, gen):
+        parts = ['session worker %r failed to start or exited before cutover'
+                 % gen.label]
+        if gen.init_error:
+            parts.append('initialize() raised: %s' % gen.init_error)
+        code = gen.popen.poll()
+        if code is not None:
+            parts.append('exit status %r' % (code,))
+        return '; '.join(parts)
+
+    def _active_gen_locked(self):
+        for gen in self._gens:
+            if gen.state == 'active':
+                return gen
+        return None
+
+    def _eligible_gen_locked(self):
+        """Generation allowed to start new requests right now."""
+        if self._phase != 'idle':
+            return None
+        return self._active_gen_locked()
+
+    # ------------------------------------------------------------- monitor
+
+    def _monitor_gen(self, gen):
+        try:
+            self._read_gen_control(gen)
+        except Exception:
+            traceback.print_exc()
+        popen = gen.popen
+        try:
+            popen.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                popen.terminate()
+            except OSError:
+                pass
+            try:
+                popen.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    popen.kill()
+                except OSError:
+                    pass
+                popen.wait()
+        affected = []
+        with self._cond:
+            if gen.state == 'starting':
+                # Candidate died/closed before the cutover committed.
+                gen.failed = True
+            if gen.state == 'active':
+                # An active generation vanishing may drop sessions whose
+                # request never concluded; the spec permits disconnecting
+                # exactly those affected sessions (no request is redone).
+                for session in self._sessions.values():
+                    inflight = session.inflight
+                    if inflight is not None and inflight.gen is gen:
+                        affected.append(session)
+            if gen in self._gens:
+                self._gens.remove(gen)
+            gen.state = 'gone'
+            self._cond.notify_all()
+        gen.reaped.set()
+        for session in affected:
+            session.abort = True
+            session.wake()
+        self._wake_acceptor()
+        self._wake_all_sessions()
+        try:
+            gen.control.close()
+        except OSError:
+            pass
+
+    def _read_gen_control(self, gen):
+        reader = gen.control.makefile('rb')
+        while True:
+            line = reader.readline()
+            if not line:
+                return
+            parts = line.split()
+            if not parts:
+                continue
+            kind = parts[0]
+            if kind == b'READY':
+                with self._cond:
+                    if gen.state == 'starting':
+                        gen.ready = True
+                    self._cond.notify_all()
+            elif kind == b'INIT-ERR':
+                with self._cond:
+                    gen.init_error = line[len(b'INIT-ERR'):].strip() \
+                        .decode('ascii', 'replace')
+                    if gen.state == 'starting':
+                        gen.failed = True
+                    self._cond.notify_all()
+            elif kind == b'RESP' and len(parts) == 3:
+                try:
+                    cid = int(parts[1])
+                    length = int(parts[2])
+                except ValueError:
+                    continue
+                payload = reader.read(length)
+                if len(payload) != length:
+                    return
+                self._on_gen_response(gen, cid, payload)
+            elif kind == b'HERR' and len(parts) == 2:
+                try:
+                    cid = int(parts[1])
+                except ValueError:
+                    continue
+                self._on_gen_error(gen, cid)
+
+    def _on_gen_response(self, gen, cid, payload):
+        wake_session = None
+        with self._cond:
+            gen.outstanding = max(0, gen.outstanding - 1)
+            session = self._sessions.get(cid)
+            request = session.inflight if session is not None else None
+            if request is not None and request.gen is gen:
+                # Enqueue before clearing the pipeline slot so this response
+                # stays ordered ahead of anything a later request produces.
+                with session.out_lock:
+                    session.outbuf.extend(payload)
+                session.inflight = None
+                wake_session = session
+            self._cond.notify_all()
+        if wake_session is not None:
+            wake_session.wake()
+
+    def _on_gen_error(self, gen, cid):
+        wake_session = None
+        with self._cond:
+            gen.outstanding = max(0, gen.outstanding - 1)
+            session = self._sessions.get(cid)
+            request = session.inflight if session is not None else None
+            if request is not None and request.gen is gen:
+                with session.out_lock:
+                    session.outbuf.extend(b'ERR handler\n')
+                session.inflight = None
+                session.dying = True
+                session.terminal_queued = True
+                wake_session = session
+            self._cond.notify_all()
+        if wake_session is not None:
+            wake_session.wake()
+
+    # -------------------------------------------------------------- acceptor
+
+    def _accept_loop(self):
+        while True:
+            with self._cond:
+                if self._closed:
+                    return
+                can_accept = self._in_use < self._limit
+            if not can_accept:
+                self._wait_for_accept_wakeup()
+                continue
+            try:
+                readable, _, _ = select.select(
+                    [self._socket, self._wake_r], [], [])
+            except (OSError, ValueError):
+                return
+            if self._wake_r in readable:
+                self._drain_accept_wakeup()
+                continue
+            try:
+                conn, _ = self._socket.accept()
+            except BlockingIOError:
+                continue
+            except OSError as exc:
+                if exc.errno == errno.ECONNABORTED:
+                    continue
+                return
+            self._accept_connection(conn)
+
+    def _accept_connection(self, conn):
+        conn.setblocking(False)
+        if self._send_buffer is not None:
+            # Requested value only; Linux may double/clamp the real buffer.
+            try:
+                conn.setsockopt(socket.SOL_SOCKET,
+                                socket.SO_SNDBUF, self._send_buffer)
+            except OSError:
+                pass
+        with self._cond:
+            if self._closed or self._in_use >= self._limit:
+                conn.close()
+                return
+            cid = next(self._cid_seq)
+            self._in_use += 1
+            session = _Session(cid, conn)
+            self._sessions[cid] = session
+            session.thread = threading.Thread(
+                target=self._session_loop, args=(session,),
+                name='session-%d' % cid, daemon=True)
+            session.thread.start()
+
+    def _wake_acceptor(self):
+        try:
+            self._wake_w.send(b'\0')
+        except (BlockingIOError, OSError):
+            pass
+
+    def _wait_for_accept_wakeup(self):
+        try:
+            select.select([self._wake_r], [], [])
+        except (OSError, ValueError):
+            pass
+        self._drain_accept_wakeup()
+
+    def _drain_accept_wakeup(self):
+        try:
+            while self._wake_r.recv(64):
+                pass
+        except (BlockingIOError, OSError):
+            pass
+
+    def _wake_all_sessions(self):
+        with self._cond:
+            sessions = list(self._sessions.values())
+        for session in sessions:
+            session.wake()
+
+    # ----------------------------------------------------------- session pump
+
+    def _session_loop(self, session):
+        try:
+            while not session.closed and not session.abort and not self._closed:
+                wants_read = (not session.fatal
+                              and not session.client_eof
+                              and session.staged_bytes() < SESSION_STAGE_LIMIT)
+                read_fds = [session.wake_r]
+                if wants_read:
+                    read_fds.append(session.conn)
+                write_fds = []
+                if session.pending_bytes() > 0:
+                    write_fds.append(session.conn)
+                try:
+                    rlist, wlist, _ = select.select(
+                        read_fds, write_fds, [], 1.0)
+                except (OSError, ValueError):
+                    break
+                if session.abort or self._closed:
+                    break
+                if session.wake_r in rlist:
+                    session.drain_wake()
+                if session.conn in rlist and not self._session_read(session):
+                    break
+                if session.conn in wlist and not self._session_flush(session):
+                    break
+                self._session_pump(session)
+        except Exception:
+            # A pump must never die silently and leak its slot.
+            traceback.print_exc()
+        finally:
+            self._session_teardown(session)
+
+    def _session_read(self, session):
+        budget = SESSION_STAGE_LIMIT - session.staged_bytes()
+        if budget <= 0:
+            return True
+        try:
+            data = session.conn.recv(min(4096, budget))
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        if not data:
+            session.client_eof = True
+            if session.line:
+                # A final line without its LF is truncated by the half-close.
+                session.fatal = 'framing'
+            session.wake()
+            return True
+        session.line.extend(data)
+        self._parse_input(session)
+        return True
+
+    def _parse_input(self, session):
+        if session.fatal is not None:
+            return
+        while True:
+            index = session.line.find(b'\n')
+            if index < 0:
+                break
+            frame = bytes(session.line[:index + 1])
+            del session.line[:index + 1]
+            if len(frame) > SESSION_MAX_REQUEST:
+                session.fatal = 'framing'
+                break
+            session.queue.append(frame)
+        if session.fatal is None and len(session.line) >= SESSION_MAX_REQUEST:
+            # 256 bytes with no LF means the terminating LF would make the
+            # request longer than 256 bytes.
+            session.fatal = 'framing'
+        if session.fatal is not None:
+            session.wake()
+
+    def _session_flush(self, session):
+        try:
+            while True:
+                with session.out_lock:
+                    if not session.outbuf:
+                        return True
+                    try:
+                        # send() consumes the buffer before returning, so no
+                        # export survives the following deletion.
+                        written = session.conn.send(session.outbuf)
+                    except BlockingIOError:
+                        return True
+                    if written <= 0:
+                        return True
+                    del session.outbuf[:written]
+        except OSError:
+            return False
+
+    def _session_pump(self, session):
+        self._maybe_dispatch(session)
+        self._update_terminal(session)
+
+    def _maybe_dispatch(self, session):
+        with self._cond:
+            if session.closed or session.abort:
+                return
+            if session.inflight is not None or not session.queue:
+                return
+            if session.fatal is not None and session.fatal != 'framing':
+                return
+            gen = self._eligible_gen_locked()
+            if gen is None:
+                return
+            frame = session.queue.popleft()
+            request = _SessionRequest(session.cid, gen, frame)
+            session.inflight = request
+            gen.outstanding += 1
+            control = gen.control
+            send_lock = gen.send_lock
+        try:
+            with send_lock:
+                control.sendall(b'REQ %d %d\n' % (session.cid, len(frame)))
+                control.sendall(frame)
+        except OSError:
+            # The generation channel is gone; the monitor reaps the gen and
+            # aborts affected sessions.  This request never started in a
+            # handler, so drop the reservation and close the session.
+            with self._cond:
+                if session.inflight is request:
+                    session.inflight = None
+                gen.outstanding = max(0, gen.outstanding - 1)
+                self._cond.notify_all()
+            session.abort = True
+            session.wake()
+
+    def _update_terminal(self, session):
+        # Framing failure: finish and deliver every earlier valid request
+        # first, then the ERR framing line, then close.
+        if (session.fatal == 'framing' and not session.dying
+                and session.inflight is None and not session.queue):
+            session.append_output(b'ERR framing\n')
+            session.dying = True
+        if session.dying:
+            if session.pending_bytes() == 0:
+                session.closed = True
+            return
+        # Clean write-direction EOF: answer everything already received and
+        # flush, then let the client see EOF.
+        if (session.client_eof and session.inflight is None
+                and not session.queue and session.pending_bytes() == 0):
+            session.closed = True
+
+    def _session_teardown(self, session):
+        with self._cond:
+            session.closed = True
+            existed = self._sessions.pop(session.cid, None) is not None
+            if existed:
+                self._in_use -= 1
+            self._cond.notify_all()
+        # Best-effort drain of bytes the client sent but the framing rules
+        # left unread.  Closing with a non-empty receive queue makes Linux
+        # answer with RST; draining first lets the client observe the clean
+        # EOF that follows the terminal error frame.
+        try:
+            session.conn.setblocking(False)
+            while True:
+                chunk = session.conn.recv(65536)
+                if not chunk:
+                    break
+        except (BlockingIOError, OSError):
+            pass
+        try:
+            session.conn.close()
+        except OSError:
+            pass
+        try:
+            session.wake_r.close()
+            session.wake_w.close()
+        except OSError:
+            pass
+        self._wake_acceptor()

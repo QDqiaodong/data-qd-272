@@ -32,6 +32,94 @@ with ManagedListener(connection_limit=2) as listener:
 
 `demo_managed.py` walks through a failing candidate, a killed active generation and a successor takeover, printing real pids, responses, slot usage and the kernel listen-queue depth.
 
+## Managed sessions across retirement
+
+`SessionListener(backlog=8, connection_limit=2, send_buffer=None)` is the session mode for a deployment agent that keeps sending requests over one long-lived TCP connection. The listener process itself owns every accepted client socket for the whole life of the session and relays raw request bytes to a worker generation over a private control channel; the client never sees a reconnect when the processing generation is replaced. The existing `ManagedListener`, `Listener`, `worker.py --managed` and all other workers keep their original interfaces and fd-passing rules.
+
+```python
+from activation import SessionListener, TransitionError
+
+with SessionListener(backlog=8, connection_limit=2, send_buffer=4096) as sessions:
+    current = sessions.replace('worker.py', 'v1')   # worker.py has a built-in
+                                                    # session echo handler
+    # clients connect to sessions.address and speak the LF request protocol
+    ...
+    new = sessions.replace('/srv/my_session_worker.py', 'v2',
+                          'config.json', timeout=3)
+```
+
+`backlog` (1–32) and `connection_limit` (1–8) use the same bounds and `TypeError`/`ValueError` conventions as `ManagedListener`; `label` (1–32 ASCII bytes), at most eight string arguments (each ≤256 UTF-8 bytes) and `timeout` (a number, booleans rejected, `0 < timeout <= 10`) are validated exactly like `ManagedListener.replace`. `send_buffer` is `None` or an integer in 1024–65536 (booleans rejected): when set it is passed as the `SO_SNDBUF` request on each accepted server-side TCP socket, and Linux may double or clamp the real value.
+
+### Session worker contract
+
+A new-mode script is started as `python your_worker.py --session CONTROL_FD LABEL [ARGS...]` and calls `run_session_worker(initialize, handle)` from `worker.py`:
+
+```python
+from worker import run_session_worker
+
+
+def initialize(label, *args):
+    # Runs once inside the candidate process; return the per-generation
+    # application state, or raise to fail the startup.
+    return {'label': label, 'config': args[0]}
+
+
+def handle(state, request):
+    # request is one raw LF-terminated line, at most 256 bytes incl. LF.
+    # Return the complete response as 1..131072 raw bytes; the listener
+    # writes those bytes verbatim on the original client connection.
+    return state['label'].encode('ascii') + b':' + request
+
+
+if __name__ == '__main__':
+    run_session_worker(initialize, handle)
+```
+
+Each request line contains its trailing LF and is at most 256 bytes. Clients may pipeline arbitrarily many requests and the session never has a total request cap: responses are concatenated in request order on the one connection. An overlong line, or a final line truncated by the client's write-half-close, makes the listener deliver every earlier response first and then send `ERR framing\n` and close. A clean write-direction EOF likewise waits for the earlier responses. If `handle` raises or returns something that is not 1–131072 bytes of bytes-like data, that request gets `ERR handler\n` and only its session is closed; other sessions are unaffected.
+
+### Per-session flow control and global slots
+
+Each session has at most one request that has been started in a worker and whose complete response has not yet been collected; while it is in flight at most 256 bytes of later input are staged in the listener. A client that stops reading or keeps sending therefore blocks on its own TCP backpressure (the listener stops reading that socket once the staging budget is full) and cannot stall other sessions. The listener accepts at most `connection_limit` open TCP connections across all generations; a handover keeps the same connection counting as one slot for its whole lifetime, and once the slots are full new clients complete their handshake in the kernel listen queue of the unchanged address instead of being accepted and queued in a process. At most two worker generations exist at once and an unreaped child still occupies a slot.
+
+### Replacement boundary and snapshot
+
+`snapshot()` is safe to call from another thread and returns:
+
+```python
+{'active': <current pid or None>,      # generation owning traffic eligibility
+ 'starting': <candidate pid or None>,  # candidate before the cutover is effective
+ 'draining': <old pid or None>,        # old gen that yielded but is exiting/reaping
+ 'in_use': <accepted, open connections>,
+ 'phase': 'idle' | 'starting' | 'quiescing',
+ 'pending_output': <sessions with a complete response whose bytes are still
+                     in the listener's user-space send queue>}
+```
+
+The first generation becomes active as soon as its `initialize` succeeds and `READY` is sent. A later `replace` starts the candidate (`phase='starting'`); when initialization succeeds the listener enters `quiescing`: the old generation must not start new requests and the candidate processes no business, while requests already started in the old generation run to their complete response or a definitive error. Only after that gate is empty does the cutover commit atomically: the candidate becomes `active`, the old generation becomes `draining` and is told to exit, and all subsequent requests — including complete or partially received requests that were waiting — go to the new generation with their bytes and per-connection order intact. A response whose bytes are still queued because the client is not reading already releases the old generation's processing eligibility: the old process exits and is reaped while those bytes are still flushed on the original connection, ahead of the new generation's responses for that same connection.
+
+`replace` returns the new generation's `subprocess.Popen` only after the cutover commits. Failures raise `TransitionError`:
+
+- `startup-failed` — the candidate's `initialize` raised, it sent `INIT-ERR`, or it disconnected/exited before the cutover became effective (including being killed while `quiescing`). The candidate is terminated and reaped, the old generation regains eligibility, and all original connections, in-flight requests, pending output and unprocessed input are preserved; started requests are never re-executed.
+- `startup-timeout` — initialization plus the quiescing gate did not complete within the single `timeout` deadline (for example a handler outlives the deadline). The candidate is reaped and the old generation keeps the session and finishes the blocked request afterwards.
+- `busy` — another replacement is already in progress or two generation slots are still occupied by unreaped processes. No process is started by the rejected call.
+
+An active generation that exits without warning may have the sessions with requests still in flight to it disconnected; those started requests are not redone, while sessions with only queued input remain for the next generation. `close()` stops the acceptor, closes every client connection and terminates/reaps all worker generations.
+
+### On-call playbook
+
+When a deployment update calls `replace` and gets an error:
+
+1. **`busy`** — an update is already running or the previous generation has not been reaped yet. This is transient and nothing was launched for the rejected call. Poll `snapshot()` until `phase == 'idle'` and `draining is None` (the old process exited after its started work), then call `replace` again. Do not start a second updater concurrently.
+2. **`startup-failed`** — the candidate failed initialization or died during the quiescing window. The platform already cleaned up the candidate and left the old generation serving; client connections and in-flight work are intact. Read the candidate worker's stderr and the `initialize()` error detail (available on the exception via `str(exc)`), fix the worker script or its arguments, and retry `replace`. The failed candidate never handled business.
+3. **`startup-timeout`** — either candidate startup was too slow or an already-started old-generation handler did not finish inside `timeout` (default 3 s, maximum 10 s). The candidate was killed and reaped and the old generation still owns the affected sessions; release or fix the long-running handler (the test fixture uses explicit signals for exactly this) and let the old responses drain, then retry. For genuinely slow initialization use a larger `timeout`; the same deadline covers startup and the quiescing wait.
+
+The automated acceptance for this mode is `test_session.py`: it drives real TCP clients and `session_fixture.py` subprocesses through the two scripted handover scenarios (a killed `vbad` candidate with A/B/C slot and queue checks, then a `v2` cutover with a 128 KiB pending response, ordered cross-generation responses on one connection and the queued C client admitted after A's half-close) plus the `startup-timeout` recovery and framing/error/staging regressions.
+
+```sh
+python3 -m unittest -v test_session.py
+python3 demo_session.py
+```
+
 ## Multiplexing worker
 
 `mux_worker.py` is an optional managed worker that funnels every accepted client connection through a single uplink TCP connection to an aggregator. Local clients still speak plain TCP; the aggregator sees one framed stream per client on the shared uplink.
@@ -239,8 +327,10 @@ python3 -m venv .venv
 .venv/bin/python -m pip check
 .venv/bin/python -m unittest -v
 .venv/bin/python -m unittest -v test_event.py
+.venv/bin/python -m unittest -v test_session.py
 .venv/bin/python demo.py
 .venv/bin/python demo_managed.py
+.venv/bin/python demo_session.py
 .venv/bin/python demo_mux.py
 .venv/bin/python demo_routed.py
 ```
